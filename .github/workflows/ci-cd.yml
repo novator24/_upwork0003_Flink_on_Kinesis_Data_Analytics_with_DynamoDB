@@ -1,0 +1,289 @@
+name: AWS Streaming Demo CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  AWS_REGION: us-east-1
+  ENVIRONMENT: demo
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up JDK 11
+      uses: actions/setup-java@v3
+      with:
+        java-version: '11'
+        distribution: 'temurin'
+
+    - name: Cache Maven dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.m2
+        key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+        restore-keys: ${{ runner.os }}-m2
+
+    - name: Test Kafka Producer
+      run: |
+        cd kafka-producer
+        mvn clean test
+
+    - name: Test Spark Jobs
+      run: |
+        cd spark-jobs
+        mvn clean test
+
+    - name: Test Flink Applications
+      run: |
+        cd flink-applications
+        mvn clean test
+
+  build:
+    name: Build Applications
+    needs: test
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Set up JDK 11
+      uses: actions/setup-java@v3
+      with:
+        java-version: '11'
+        distribution: 'temurin'
+
+    - name: Cache Maven dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.m2
+        key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+        restore-keys: ${{ runner.os }}-m2
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Build Kafka Producer
+      run: |
+        cd kafka-producer
+        mvn clean package
+        aws s3 cp target/kafka-producer-1.0-SNAPSHOT.jar s3://${{ secrets.S3_BUCKET }}/artifacts/kafka-producer/
+
+    - name: Build Spark Jobs
+      run: |
+        cd spark-jobs
+        mvn clean package
+        aws s3 cp target/spark-streaming-jobs-1.0-SNAPSHOT.jar s3://${{ secrets.S3_BUCKET }}/artifacts/spark-jobs/
+
+    - name: Build Flink Applications
+      run: |
+        cd flink-applications
+        mvn clean package
+        aws s3 cp target/flink-streaming-apps-1.0-SNAPSHOT.jar s3://${{ secrets.S3_BUCKET }}/artifacts/flink-apps/
+
+  infrastructure:
+    name: Deploy Infrastructure
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v2
+      with:
+        terraform_version: 1.5.0
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Terraform Init
+      run: |
+        cd infrastructure
+        terraform init -backend-config="bucket=${{ secrets.TERRAFORM_STATE_BUCKET }}" \
+                      -backend-config="key=${{ env.ENVIRONMENT }}/terraform.tfstate" \
+                      -backend-config="region=${{ env.AWS_REGION }}"
+
+    - name: Terraform Plan
+      run: |
+        cd infrastructure
+        terraform plan -var="environment=${{ env.ENVIRONMENT }}" \
+                      -var="aws_region=${{ env.AWS_REGION }}" \
+                      -out=tfplan
+
+    - name: Terraform Apply
+      run: |
+        cd infrastructure
+        terraform apply -auto-approve tfplan
+
+    - name: Output Infrastructure Details
+      run: |
+        cd infrastructure
+        terraform output -json > ../infrastructure-outputs.json
+
+    - name: Upload Infrastructure Outputs
+      uses: actions/upload-artifact@v3
+      with:
+        name: infrastructure-outputs
+        path: infrastructure-outputs.json
+
+  deploy-applications:
+    name: Deploy Applications
+    needs: infrastructure
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Download Infrastructure Outputs
+      uses: actions/download-artifact@v3
+      with:
+        name: infrastructure-outputs
+
+    - name: Deploy Spark Jobs to EMR
+      run: |
+        EMR_CLUSTER_ID=$(jq -r '.emr_cluster_id.value' infrastructure-outputs.json)
+        aws emr add-steps --cluster-id $EMR_CLUSTER_ID \
+          --steps '[{
+            "Name": "Copy Spark JAR",
+            "ActionOnFailure": "CONTINUE",
+            "HadoopJarStep": {
+              "Jar": "command-runner.jar",
+              "Args": ["aws", "s3", "cp", "s3://${{ secrets.S3_BUCKET }}/artifacts/spark-jobs/spark-streaming-jobs-1.0-SNAPSHOT.jar", "/home/hadoop/"]
+            }
+          }]'
+
+    - name: Update Flink Application
+      run: |
+        FLINK_APP_NAME=$(jq -r '.flink_application_name.value' infrastructure-outputs.json)
+        S3_BUCKET=$(jq -r '.flink_s3_bucket_name.value' infrastructure-outputs.json)
+        
+        # Copy JAR to Flink S3 bucket
+        aws s3 cp s3://${{ secrets.S3_BUCKET }}/artifacts/flink-apps/flink-streaming-apps-1.0-SNAPSHOT.jar \
+                  s3://$S3_BUCKET/flink-streaming-app.jar
+        
+        # Update Flink application
+        aws kinesisanalyticsv2 update-application \
+          --application-name $FLINK_APP_NAME \
+          --current-application-version-id 1 \
+          --application-configuration-update '{
+            "ApplicationCodeConfigurationUpdate": {
+              "CodeContentUpdate": {
+                "S3ContentLocationUpdate": {
+                  "BucketARNUpdate": "arn:aws:s3:::'$S3_BUCKET'",
+                  "FileKeyUpdate": "flink-streaming-app.jar"
+                }
+              }
+            }
+          }'
+
+    - name: Start Data Generation
+      run: |
+        MSK_BOOTSTRAP_SERVERS=$(jq -r '.msk_bootstrap_brokers_tls.value' infrastructure-outputs.json)
+        
+        # Deploy Lambda function for data generation
+        aws lambda create-function \
+          --function-name ${{ env.ENVIRONMENT }}-kafka-producer \
+          --runtime java11 \
+          --role arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ env.ENVIRONMENT }}-lambda-producer-role \
+          --handler com.aws.demo.kafka.StreamingDataProducer::handleRequest \
+          --code S3Bucket=${{ secrets.S3_BUCKET }},S3Key=artifacts/kafka-producer/kafka-producer-1.0-SNAPSHOT.jar \
+          --environment Variables='{
+            "BOOTSTRAP_SERVERS": "'$MSK_BOOTSTRAP_SERVERS'",
+            "TOPIC": "streaming-events",
+            "USE_IAM": "true"
+          }' \
+          --timeout 300 || echo "Function already exists"
+
+  monitoring:
+    name: Setup Monitoring
+    needs: deploy-applications
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Create CloudWatch Alarms
+      run: |
+        # Create additional custom alarms
+        aws cloudwatch put-metric-alarm \
+          --alarm-name "${{ env.ENVIRONMENT }}-pipeline-health" \
+          --alarm-description "Overall pipeline health check" \
+          --metric-name "PipelineHealth" \
+          --namespace "StreamingDemo/Pipeline" \
+          --statistic Sum \
+          --period 300 \
+          --threshold 1 \
+          --comparison-operator LessThanThreshold \
+          --evaluation-periods 2
+
+    - name: Send Deployment Notification
+      run: |
+        aws sns publish \
+          --topic-arn arn:aws:sns:${{ env.AWS_REGION }}:${{ secrets.AWS_ACCOUNT_ID }}:${{ env.ENVIRONMENT }}-streaming-alerts \
+          --message "Deployment completed successfully for ${{ env.ENVIRONMENT }} environment. Pipeline is now operational."
+
+  cleanup:
+    name: Cleanup Resources (Manual Trigger)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v2
+      with:
+        terraform_version: 1.5.0
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Terraform Destroy
+      run: |
+        cd infrastructure
+        terraform init -backend-config="bucket=${{ secrets.TERRAFORM_STATE_BUCKET }}" \
+                      -backend-config="key=${{ env.ENVIRONMENT }}/terraform.tfstate" \
+                      -backend-config="region=${{ env.AWS_REGION }}"
+        terraform destroy -auto-approve \
+                         -var="environment=${{ env.ENVIRONMENT }}" \
+                         -var="aws_region=${{ env.AWS_REGION }}"
